@@ -1,0 +1,34 @@
+[package]
+name = "owlfold-laravel-mcp"
+version = "0.1.0"
+description = "A Model Context Protocol (MCP) server core for Laravel Rust and axum: stateless Streamable HTTP, JSON-RPC dispatch, tools with JSON Schema, and the exact wire format of a PHP Laravel MCP server"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/owlfold/laravel-rust-mcp"
+authors = ["Volodymyr Pichkurov <31301297+vladimir-pitchkurov@users.noreply.github.com>"]
+readme = "README.md"
+keywords = ["laravel", "mcp", "json-rpc", "php", "migration"]
+categories = ["web-programming::http-server", "network-programming", "encoding"]
+include = ["src/**", "README.md", "CHANGELOG.md", "LICENSE.md"]
+
+[dependencies]
+# preserve_order: PHP arrays keep their key order, and so must every answer.
+serde_json = { version = "1", features = ["preserve_order"] }
+http = "1"
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "rt"] }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+doc_markdown = "allow"

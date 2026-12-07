@@ -1,0 +1,29 @@
+# Publishes a new version to crates.io when a tag like v0.1.1 is pushed, through crates.io's
+# Trusted Publishing (a short-lived token from GitHub's OIDC; no secret is stored).
+# On crates.io: owlfold-laravel-mcp → Settings → Trusted Publishing → GitHub:
+# repository owlfold/laravel-rust-mcp, workflow release.yml, environment release.
+# (The very first version is published by hand: Trusted Publishing needs the crate to exist.)
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: The tag matches the version in Cargo.toml
+        run: test "v$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')" = "$GITHUB_REF_NAME"
+      - run: cargo test --locked
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - run: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
