@@ -8,7 +8,7 @@ license = "MIT"
 repository = "https://github.com/owlfold/laravel-rust-mcp"
 authors = ["Volodymyr Pichkurov <31301297+vladimir-pitchkurov@users.noreply.github.com>"]
 readme = "README.md"
-keywords = ["mcp", "model-context-protocol", "axum", "laravel", "json-rpc"]
+keywords = ["mcp", "llm", "axum", "laravel", "json-rpc"]
 categories = ["web-programming::http-server", "network-programming", "api-bindings"]
 include = ["src/**", "examples/**", "README.md", "CHANGELOG.md", "LICENSE.md"]
 
