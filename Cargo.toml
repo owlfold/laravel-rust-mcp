@@ -1,24 +1,53 @@
 [package]
 name = "owlfold-laravel-mcp"
-version = "0.1.0"
-description = "A Model Context Protocol (MCP) server core for Laravel Rust and axum: stateless Streamable HTTP, JSON-RPC dispatch, tools with JSON Schema, and the exact wire format of a PHP Laravel MCP server"
+version = "0.2.0"
+description = "A Model Context Protocol (MCP) server library for Rust web apps (axum, Laravel Rust): Streamable HTTP, tools with typed inputs and JSON Schema, resources, prompts, OAuth resource-server helpers — plus the byte-exact wire format of a PHP Laravel MCP server"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/owlfold/laravel-rust-mcp"
 authors = ["Volodymyr Pichkurov <31301297+vladimir-pitchkurov@users.noreply.github.com>"]
 readme = "README.md"
-keywords = ["laravel", "mcp", "json-rpc", "php", "migration"]
-categories = ["web-programming::http-server", "network-programming", "encoding"]
-include = ["src/**", "README.md", "CHANGELOG.md", "LICENSE.md"]
+keywords = ["mcp", "model-context-protocol", "axum", "laravel", "json-rpc"]
+categories = ["web-programming::http-server", "network-programming", "api-bindings"]
+include = ["src/**", "examples/**", "README.md", "CHANGELOG.md", "LICENSE.md"]
+
+[features]
+default = []
+# JSON Schema for typed tool inputs and outputs, generated from your Rust types.
+schemars = ["dep:schemars"]
+# `axum::router()` and `axum::serve()`: mount an `Endpoint` on an axum router.
+axum = ["dep:axum"]
+# `laravel::route()`: mount an `Endpoint` on a Laravel Rust router (Laravel Rust is axum).
+laravel = ["axum", "dep:laravel"]
 
 [dependencies]
-# preserve_order: PHP arrays keep their key order, and so must every answer.
+# preserve_order: PHP arrays keep their key order, and so must every answer of the PHP mode.
 serde_json = { version = "1", features = ["preserve_order"] }
+serde = "1"
 http = "1"
+base64 = "0.22"
+schemars = { version = "1", optional = true }
+axum = { version = "0.8", optional = true, default-features = false }
+laravel = { package = "laravel-rust", version = "0.2", optional = true, default-features = false }
 
 [dev-dependencies]
-tokio = { version = "1", default-features = false, features = ["macros", "rt"] }
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "rt-multi-thread", "net"] }
+serde = { version = "1", features = ["derive"] }
+proptest = { version = "1", default-features = false, features = ["std"] }
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
+
+[[example]]
+name = "axum_minimal"
+required-features = ["axum", "schemars"]
+
+[[example]]
+name = "with_oauth"
+required-features = ["axum", "schemars"]
+
+[[example]]
+name = "laravel_rust"
+required-features = ["laravel", "schemars"]
 
 [package.metadata.docs.rs]
 all-features = true

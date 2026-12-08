@@ -25,9 +25,150 @@ pub struct ToolDefinition {
     pub annotations: Value,
     /// The permission (scope) a caller needs to see and call the tool; `None` for every caller.
     pub scope: Option<String>,
+    /// JSON Schema of `structuredContent` (MCP `outputSchema`), if the tool declares one.
+    /// Listed in the standard mode only (the PHP mode lists what PHP lists).
+    pub output_schema: Option<Value>,
+    /// `_meta` of the listing, if any (standard mode only).
+    pub meta: Option<Value>,
 }
 
 impl ToolDefinition {
+    /// A tool named `name` that takes no arguments (`{"type": "object"}`), visible to every
+    /// caller. Chain the builder methods below to describe it.
+    ///
+    /// ```
+    /// use owlfold_laravel_mcp::ToolDefinition;
+    /// use serde_json::json;
+    ///
+    /// let tool = ToolDefinition::new("search_posts")
+    ///     .title("Search posts")
+    ///     .description("Full-text search over the board.")
+    ///     .input_schema(json!({
+    ///         "type": "object",
+    ///         "properties": {"query": {"type": "string"}},
+    ///         "required": ["query"],
+    ///     }))
+    ///     .read_only()
+    ///     .scope("board:read");
+    /// assert_eq!(tool.annotations["readOnlyHint"], true);
+    /// ```
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            title: String::new(),
+            description: String::new(),
+            input_schema: json!({"type": "object"}),
+            annotations: json!({}),
+            scope: None,
+            output_schema: None,
+            meta: None,
+        }
+    }
+
+    /// A short human title.
+    #[must_use]
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+
+    /// What the tool does, for the model.
+    #[must_use]
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = description.into();
+        self
+    }
+
+    /// The JSON Schema of the arguments (an object schema).
+    #[must_use]
+    pub fn input_schema(mut self, schema: Value) -> Self {
+        self.input_schema = schema;
+        self
+    }
+
+    /// The JSON Schema of `structuredContent`.
+    #[must_use]
+    pub fn output_schema(mut self, schema: Value) -> Self {
+        self.output_schema = Some(schema);
+        self
+    }
+
+    /// The scope a caller needs to see and call the tool (hidden from `tools/list` without it).
+    #[must_use]
+    pub fn scope(mut self, scope: impl Into<String>) -> Self {
+        self.scope = Some(scope.into());
+        self
+    }
+
+    /// Set one annotation (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`,
+    /// or your own).
+    #[must_use]
+    pub fn annotation(mut self, key: &str, value: impl Into<Value>) -> Self {
+        if !self.annotations.is_object() {
+            self.annotations = json!({});
+        }
+        if let Value::Object(map) = &mut self.annotations {
+            map.insert(key.to_owned(), value.into());
+        }
+        self
+    }
+
+    /// `readOnlyHint: true` — the tool changes nothing.
+    #[must_use]
+    pub fn read_only(self) -> Self {
+        self.annotation("readOnlyHint", true)
+    }
+
+    /// `destructiveHint: true` — the tool may delete or overwrite data.
+    #[must_use]
+    pub fn destructive(self) -> Self {
+        self.annotation("readOnlyHint", false)
+            .annotation("destructiveHint", true)
+    }
+
+    /// `idempotentHint: true` — calling it twice with the same arguments does no more.
+    #[must_use]
+    pub fn idempotent(self) -> Self {
+        self.annotation("idempotentHint", true)
+    }
+
+    /// `openWorldHint` — whether the tool reaches outside systems (the web, other services).
+    #[must_use]
+    pub fn open_world(self, open: bool) -> Self {
+        self.annotation("openWorldHint", open)
+    }
+
+    /// `_meta` of the listing.
+    #[must_use]
+    pub fn meta(mut self, meta: Value) -> Self {
+        self.meta = Some(meta);
+        self
+    }
+
+    /// The entry in `tools/list` of the standard mode: empty `title` and `annotations` left out,
+    /// `outputSchema` and `_meta` when set.
+    pub fn standard_listing(&self) -> Value {
+        let mut out = Map::new();
+        out.insert("name".into(), self.name.clone().into());
+        if !self.title.is_empty() {
+            out.insert("title".into(), self.title.clone().into());
+        }
+        if !self.description.is_empty() {
+            out.insert("description".into(), self.description.clone().into());
+        }
+        out.insert("inputSchema".into(), self.input_schema.clone());
+        if let Some(schema) = &self.output_schema {
+            out.insert("outputSchema".into(), schema.clone());
+        }
+        if self.annotations.as_object().is_some_and(|a| !a.is_empty()) {
+            out.insert("annotations".into(), self.annotations.clone());
+        }
+        if let Some(meta) = &self.meta {
+            out.insert("_meta".into(), meta.clone());
+        }
+        Value::Object(out)
+    }
+
     /// The definition from JSON with the keys `name`, `title`, `description`, `inputSchema`,
     /// `annotations` and, optionally, `scope` — such as a PHP server's tool list exported once.
     /// `None` when `name` is missing.
@@ -46,6 +187,8 @@ impl ToolDefinition {
                 .cloned()
                 .unwrap_or_else(|| json!({})),
             scope: text("scope"),
+            output_schema: value.get("outputSchema").cloned(),
+            meta: value.get("_meta").cloned(),
         })
     }
 
@@ -83,6 +226,32 @@ impl ToolResult {
             structured: Some(data),
             is_error: false,
         }
+    }
+
+    /// Data as `structuredContent`, and as compact JSON text for clients that read only
+    /// `content` (what the MCP specification recommends for structured results).
+    pub fn structured(data: Value) -> Self {
+        Self {
+            content: vec![json!({"type": "text", "text": data.to_string()})],
+            structured: Some(data),
+            is_error: false,
+        }
+    }
+
+    /// Plain text.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            content: vec![json!({"type": "text", "text": text.into()})],
+            structured: None,
+            is_error: false,
+        }
+    }
+
+    /// Add one more content item (an image, an embedded resource, a resource link, …).
+    #[must_use]
+    pub fn with_content(mut self, item: Value) -> Self {
+        self.content.push(item);
+        self
     }
 
     /// An error the model can read and act on.

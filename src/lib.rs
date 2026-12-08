@@ -1,69 +1,108 @@
-//! A Model Context Protocol (MCP) server core for [Laravel Rust](https://laravel.com/rust/docs),
-//! axum or any Rust HTTP stack — with the exact wire format of a PHP Laravel MCP server, so a
-//! Rust service can answer next to the PHP one, tool by tool, and take it over.
+//! A Model Context Protocol (MCP) server library for Rust web applications — axum, [Laravel
+//! Rust](https://laravel.com/rust/docs) or any stack that speaks the `http` crate.
 //!
-//! - [`Transport`]: stateless Streamable HTTP (one `POST`, one JSON answer; `202` for
-//!   notifications; `405` for `GET`/`DELETE`), the `Origin` guard, size and depth limits.
-//! - [`Server`]: JSON-RPC dispatch of `initialize`, `ping`, `tools/list`, `tools/call` and your
-//!   own methods, permission checks per tool, an audit hook ([`Context::record`]), and
-//!   [`Server::route`] — whether a message is answered here or left to another server.
-//! - [`Tool`], [`ToolDefinition`], [`ToolResult`], [`ToolError`].
-//! - [`php_json`]: PHP's `json_encode()` byte for byte; [`php`]: how PHP sees decoded JSON.
+//! **Standard mode** (new projects): [`Server::builder`] and an [`Endpoint`].
+//!
+//! - Protocol: the stateless `2026-07-28` revision (`server/discover`, per-request `_meta`,
+//!   `resultType`, caching hints, `Mcp-*` header checks) and the `initialize`-based
+//!   `2025-11-25`, `2025-06-18` and `2025-03-26` revisions on the same endpoint, without
+//!   sessions: any instance answers any request.
+//! - Tools ([`ToolDefinition`], [`Tool`]; typed with [`TypedTool`] and, with the `schemars`
+//!   feature, JSON Schemas from your types), resources and resource templates
+//!   ([`Resource`], [`ResourceTemplate`]), prompts ([`Prompt`]), completion ([`Completer`]),
+//!   cursor pagination.
+//! - Security: size and depth limits before and while parsing, the `Origin` check, sign-in
+//!   before anything is parsed ([`Authenticator`], OAuth 2.1 resource-server challenges,
+//!   [`ProtectedResourceMetadata`]), scopes per tool, prompt and resource, a rate-limit hook
+//!   ([`RateLimiter`]), an audit hook ([`Context::record`]), [`content::untrusted`] for text
+//!   other people wrote.
+//! - Integrations: the `axum` module (feature `axum`) and the `laravel` module
+//!   (feature `laravel`).
+//!
+//! **PHP-compatible mode**: [`Server::new`] with a [`Transport`] answers byte for byte as a PHP
+//! Laravel MCP server does, and [`Server::route`] lets a Rust service answer next to the PHP
+//! one, tool by tool ([`php_json`], [`php`]).
 //!
 //! ```
-//! use owlfold_laravel_mcp::{
-//!     BoxFuture, Context, Incoming, Server, ServerInfo, Tool, ToolDefinition, ToolError,
-//!     ToolResult, Transport,
-//! };
+//! use owlfold_laravel_mcp::{Endpoint, HttpRequest, NoAuth, Server, ToolDefinition, ToolResult};
+//! use owlfold_laravel_mcp::{Anonymous, BoxFuture, Tool, ToolError};
 //! use serde_json::{Map, Value, json};
 //!
-//! struct Caller;
-//! impl Context for Caller {
-//!     fn has_scope(&self, scope: &str) -> bool {
-//!         scope == "read"
-//!     }
-//! }
-//!
 //! struct Hello;
-//! impl Tool<Caller> for Hello {
-//!     fn call<'a>(&'a self, _: &'a Caller, args: Map<String, Value>) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
-//!         Box::pin(async move {
-//!             ToolError::reject_unknown(&args, &[])?;
-//!             Ok(ToolResult::json(json!({"hello": "world"})))
-//!         })
+//! impl Tool<Anonymous> for Hello {
+//!     fn call<'a>(&'a self, _: &'a Anonymous, _: Map<String, Value>)
+//!         -> BoxFuture<'a, Result<ToolResult, ToolError>> {
+//!         Box::pin(async { Ok(ToolResult::structured(json!({"hello": "world"}))) })
 //!     }
 //! }
 //!
-//! let server = Server::new(ServerInfo::new("demo", "Demo", "1.0.0"))
-//!     .tool(ToolDefinition::from_json(&json!({
-//!         "name": "hello", "title": "Say hello", "description": "Says hello.",
-//!         "inputSchema": {"type": "object", "properties": {}}, "scope": "read",
-//!     })).unwrap())
-//!     .handler("hello", Hello);
+//! let server = Server::builder("demo", "1.0.0")
+//!     .tool(ToolDefinition::new("hello").description("Says hello.").read_only(), Hello)
+//!     .build();
+//! let endpoint = Endpoint::new(server, NoAuth);
 //!
-//! let transport = Transport::new("https://example.com", 64 * 1024);
-//! let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hello"}}"#;
-//! let request = Incoming { method: "POST", origin: None, content_length: None, body };
-//! let message = transport.read(&request).unwrap();
-//! # let outcome = futures_lite(server.handle(&message, &Caller));
-//! let reply = outcome.reply().unwrap(); // `.into_http()` for axum or Laravel Rust
+//! let mut headers = http::HeaderMap::new();
+//! for (name, value) in [
+//!     ("mcp-protocol-version", "2026-07-28"),
+//!     ("mcp-method", "tools/call"),
+//!     ("mcp-name", "hello"),
+//! ] {
+//!     headers.insert(name, value.parse().unwrap());
+//! }
+//! let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hello",
+//!   "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+//!            "io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+//! # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+//! let reply = endpoint
+//!     .handle(HttpRequest { method: &http::Method::POST, headers: &headers, body })
+//!     .await;
 //! assert_eq!(reply.status, 200);
-//! # fn futures_lite<F: std::future::Future>(f: F) -> F::Output {
-//! #     tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(f)
-//! # }
+//! let answer: Value = serde_json::from_str(&reply.body).unwrap();
+//! assert_eq!(answer["result"]["structuredContent"]["hello"], "world");
+//! assert_eq!(answer["result"]["resultType"], "complete");
+//! # });
 //! ```
 
+#![forbid(unsafe_code)]
+
+pub mod auth;
+#[cfg(feature = "axum")]
+pub mod axum;
+pub mod content;
+mod endpoint;
 pub mod jsonrpc;
+#[cfg(feature = "laravel")]
+pub mod laravel;
 pub mod php;
 pub mod php_json;
+mod primitives;
 mod server;
+mod standard;
 mod tool;
 mod transport;
+mod typed;
 
+pub use auth::{
+    Anonymous, AuthError, AuthRequest, Authenticator, FnAuthenticator, NoAuth, Principal,
+    ProtectedResourceMetadata, StaticTokens, bearer_token, constant_time_eq,
+};
+pub use endpoint::{Call, Endpoint, HttpRequest, RateLimited, RateLimiter, normalize_origin};
+pub use http;
 pub use jsonrpc::Id;
+pub use primitives::{
+    Completer, Prompt, PromptArgument, PromptHandler, PromptResult, Resource, ResourceContents,
+    ResourceHandler, ResourceTemplate, StaticResource, TextPrompt,
+};
 pub use server::{
-    Context, Event, Messages, Method, MethodOutcome, Outcome, PROTOCOL_VERSIONS, Route, Server,
-    ServerInfo, Status,
+    CachePolicy, CacheScope, Context, Event, LATEST_PROTOCOL_VERSION, Messages, Method,
+    MethodOutcome, Mode, Outcome, PROTOCOL_VERSIONS, Route, STANDARD_PROTOCOL_VERSIONS, Server,
+    ServerBuilder, ServerInfo, Status, is_stateless_version,
+};
+pub use standard::{
+    META_CLIENT_CAPABILITIES, META_CLIENT_INFO, META_PROTOCOL_VERSION, META_SERVER_INFO,
 };
 pub use tool::{BoxFuture, Tool, ToolDefinition, ToolError, ToolResult};
 pub use transport::{Incoming, Reply, Transport, url_host};
+pub use typed::TypedTool;
+#[cfg(feature = "schemars")]
+pub use typed::schema_for;
