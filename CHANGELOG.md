@@ -1,6 +1,60 @@
 # Changelog
 
-## 0.1.0 — unreleased
+## 0.2.0 — unreleased
+
+A general-purpose MCP server library: a **standard mode** for new projects next to the
+PHP-compatible mode of 0.1, which is unchanged (the PHP wire tests pass byte for byte, and the
+DevSense Rust app builds and passes its tests against 0.2 without changes).
+
+### Added
+
+- **Standard mode** — `Server::builder(name, version)` → `ServerBuilder` → `Server`:
+  - MCP `2026-07-28` (stateless: per-request `_meta` with `protocolVersion` and
+    `clientCapabilities`, `server/discover`, `resultType`, `_meta.serverInfo`, `ttlMs` and
+    `cacheScope` on cacheable results, `UnsupportedProtocolVersion` `-32022` with
+    `data.supported`, unknown methods `404`) and the `initialize`-based `2025-11-25`,
+    `2025-06-18`, `2025-03-26` on the same endpoint, without sessions.
+  - Tools with `outputSchema`, annotations (`read_only()`, `destructive()`, `idempotent()`,
+    `open_world()`), `_meta`; `ToolResult::structured` / `text` / `with_content`.
+  - `TypedTool`: serde input and output; with the `schemars` feature,
+    `ToolDefinition::typed::<I, O>()` generates both JSON Schemas (2020-12).
+  - Resources (`Resource`, `StaticResource`), resource templates (`ResourceTemplate`, simple
+    `{var}` matching), `resources/read` (not found: `-32602` for 2026-07-28, `-32002` before).
+  - Prompts (`Prompt`, `TextPrompt`, `PromptHandler`) with required-argument checks.
+  - `completion/complete` (`Completer`, at most 100 values).
+  - Cursor pagination of every list method (opaque cursors, `page_size`, default 100).
+  - Scopes on tools, resources, templates and prompts: hidden from lists without the scope;
+    calls answer `403` with `WWW-Authenticate: Bearer error="insufficient_scope", scope="…"`.
+  - Audit events (`Context::record`) for `resources/read` and `prompts/get` too.
+- **`Endpoint`** — Streamable HTTP for the standard mode: `405` for anything but `POST`,
+  `Origin` allow-list (`403`), body limit before parsing (`413`), `Content-Type` (`415`),
+  `Accept` (`406`), sign-in before parsing (`401` with `resource_metadata`), JSON depth limit,
+  batch refusal, `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` / `Mcp-Param-*`
+  (`x-mcp-header`, Base64 sentinel) checks with `HeaderMismatch` `-32020`, `RateLimiter` hook
+  (`429` + `Retry-After`), `cache-control: no-store`.
+- **Auth** — `Authenticator` (`NoAuth`, `StaticTokens`, `FnAuthenticator`), `Principal`
+  (subject, token id, agent name, scopes with a `parent` → `parent:child` hierarchy),
+  `ProtectedResourceMetadata` (RFC 9728 document, well-known path and URL), `bearer_token`,
+  `constant_time_eq`, `auth::www_authenticate` (escaped header parameters).
+- `content::untrusted` and `content::UNTRUSTED_NOTE`: mark text other people wrote.
+- Features `axum` (`axum::router`, `axum::serve`) and `laravel` (`laravel::route`,
+  `laravel::metadata_route`), `schemars`.
+- Examples `axum_minimal`, `with_oauth`, `laravel_rust`; spec-conformance tests
+  (`tests/standard.rs`) and property tests (`tests/robustness.rs`: arbitrary messages, bytes
+  and headers never panic).
+- `#![forbid(unsafe_code)]`; CI runs fmt, clippy, tests, docs and packaging for the default
+  and all features, and `cargo audit`.
+
+### Changed
+
+- `Reply::into_http` never panics: an invalid header is left out.
+- `ToolDefinition` has two more fields, `output_schema` and `meta` (read by `from_json` from
+  `outputSchema` and `_meta`; listed in the standard mode only).
+- `Event` and `Outcome` are `#[non_exhaustive]`; `Outcome` has the new variants `Response`
+  and `Forbidden` (standard mode).
+- New dependencies: `serde`, `base64`; optional `schemars`, `axum`, `laravel-rust`.
+
+## 0.1.0 — 2026-12-07
 
 First release.
 

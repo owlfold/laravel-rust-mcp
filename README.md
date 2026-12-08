@@ -1,110 +1,190 @@
 # owlfold-laravel-mcp
 
-A **Model Context Protocol (MCP) server core** for **[Laravel Rust](https://laravel.com/rust/docs)**, axum or any Rust HTTP stack — with the **exact wire format of a PHP Laravel MCP server**, so a Rust service can answer next to the PHP one, tool by tool, and take it over without a single client noticing.
+A **Model Context Protocol (MCP) server library** for Rust web applications — **axum**,
+**[Laravel Rust](https://laravel.com/rust/docs)**, or anything that speaks the `http` crate.
+
+- **Spec-current**: MCP `2026-07-28` (stateless, `server/discover`) and the
+  `initialize`-based `2025-11-25` / `2025-06-18` / `2025-03-26` on one endpoint, no sessions —
+  any instance answers any request.
+- **Tools, resources, resource templates, prompts, completion, pagination**; typed tools whose
+  JSON Schemas come from your Rust types (`schemars`).
+- **Secure by default**: size and depth limits before parsing, `Origin` allow-list, sign-in
+  before anything is parsed, OAuth 2.1 resource-server challenges, scopes per tool, rate-limit
+  and audit hooks, no `unsafe`, no panics on malformed input.
+- **PHP-compatible mode**: answer byte for byte as a PHP Laravel MCP server does, and take one
+  over tool by tool ([below](#php-compatible-mode)).
 
 This is a community package. It is not part of Laravel and is not maintained by the Laravel team.
 
-## Why
-
-Moving a live Laravel application to Rust one route at a time works well behind nginx: Rust answers what it can, and answers `503` for the rest, which nginx hands to PHP. An MCP endpoint is one route, though, with dozens of tools behind it. This crate lets the Rust side:
-
-- answer the protocol itself — `initialize`, `ping`, `tools/list`, notifications, errors — byte for byte as the PHP server does;
-- run the tools already ported, and **leave every other call to PHP** ([`Server::route`](#serving-next-to-php)), decided from the message alone, before any sign-in, rate limit or query, so a deferred request is counted once, by the server that answers it;
-- keep one source of truth for tool names, descriptions and JSON Schemas: load them from a JSON export of the PHP server ([`ToolDefinition::from_json`](#tools)).
-
-It works just as well for a new MCP server written in Rust from the start.
-
-## Installation
+## Install
 
 ```toml
 [dependencies]
-owlfold-laravel-mcp = "0.1"
+owlfold-laravel-mcp = { version = "0.2", features = ["axum", "schemars"] }
 ```
 
-Dependencies: `serde_json` (with `preserve_order` — PHP arrays keep their key order, and so must the answers; this feature applies to your whole build) and `http`.
+Features: `axum` (router helpers), `laravel` (Laravel Rust routes; implies `axum`), `schemars`
+(JSON Schemas from types). The core needs only `serde_json`, `serde`, `http` and `base64`.
 
-## Usage
+## Quick start
 
 ```rust
-use owlfold_laravel_mcp::{
-    BoxFuture, Context, Incoming, Route, Server, ServerInfo, Tool, ToolDefinition, ToolError,
-    ToolResult, Transport,
-};
-use serde_json::{Map, Value, json};
+use std::sync::Arc;
+use owlfold_laravel_mcp::{Anonymous, Endpoint, NoAuth, Server, ToolDefinition, ToolError, TypedTool};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
-/// Who is calling — after your own sign-in (a bearer token, say).
-struct Caller { scopes: Vec<String> }
+#[derive(Deserialize, JsonSchema)] struct AddIn { a: i64, b: i64 }
+#[derive(Serialize, JsonSchema)] struct AddOut { sum: i64 }
+struct Add;
 
-impl Context for Caller {
-    fn has_scope(&self, scope: &str) -> bool {
-        self.scopes.iter().any(|s| s == scope)
+impl TypedTool<Anonymous> for Add {
+    type Input = AddIn;
+    type Output = AddOut;
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition::new("add").description("Add two integers.").read_only().typed::<AddIn, AddOut>()
     }
-    // fn record(&self, event) — write your audit log here (initialize and every tools/call).
-}
-
-struct ListSkills;
-
-impl Tool<Caller> for ListSkills {
-    fn call<'a>(&'a self, _: &'a Caller, args: Map<String, Value>)
-        -> BoxFuture<'a, Result<ToolResult, ToolError>> {
-        Box::pin(async move {
-            ToolError::reject_unknown(&args, &[])?;           // "Unknown argument(s): …"
-            Ok(ToolResult::json(json!({"count": 0, "groups": {}})))
-        })
+    async fn call(&self, _: &Anonymous, i: AddIn) -> Result<AddOut, ToolError> {
+        Ok(AddOut { sum: i.a.checked_add(i.b).ok_or_else(|| ToolError::input("Overflow."))? })
     }
 }
 
-let mut info = ServerInfo::new("my-server", "My Server", "1.0.0");
-info.website_url = Some("https://example.com".into());
-info.instructions = Some("Call list_skills first.".into());
-
-let server = Server::new(info)
-    .tool(ToolDefinition::from_json(&json!({
-        "name": "list_skills", "title": "List skills", "description": "…",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
-        "annotations": {"readOnlyHint": true}, "scope": "profile:read",
-    })).unwrap())
-    .handler("list_skills", ListSkills);
-
-let transport = Transport::new("https://example.com", 8 * 1024 * 1024);
+#[tokio::main]
+async fn main() {
+    let server = Server::builder("calculator", "0.1.0").typed(Add).build();
+    let app = owlfold_laravel_mcp::axum::router(Arc::new(Endpoint::new(server, NoAuth)), "/mcp");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await.unwrap();
+    axum::serve(listener, app).await.unwrap();
+}
 ```
 
-In a handler (Laravel Rust shown; axum is the same with its request type):
+Then `claude mcp add --transport http calc http://127.0.0.1:3000/mcp`, or open it in the MCP
+Inspector. Full examples: [`examples/axum_minimal.rs`](examples/axum_minimal.rs) (tool,
+resource, prompt), [`examples/with_oauth.rs`](examples/with_oauth.rs) (bearer tokens, scopes,
+rate limit, audit, untrusted content), [`examples/laravel_rust.rs`](examples/laravel_rust.rs).
+
+## Building a server
 
 ```rust
-async fn mcp(request: Request) -> Response {
-    let incoming = Incoming {
-        method: request.method().as_str(),
-        origin: request.header("origin"),
-        content_length: request.header("content-length"),
-        body: request.content().unwrap_or_default(),
-    };
-    let message = match transport.read(&incoming) {
-        Ok(message) => message,
-        Err(reply) => return reply.into_http().into_response(),
-    };
-    let caller = /* your sign-in */;
-    match server.handle(&message, &caller).await.reply() {
-        Some(reply) => reply.into_http().into_response(),
-        None => StatusCode::SERVICE_UNAVAILABLE.into_response(), // deferred
-    }
-}
+let server = Server::<Caller>::builder("board", "1.0.0")
+    .title("Team board")
+    .instructions("Call team_brief first. ".to_owned() + owlfold_laravel_mcp::content::UNTRUSTED_NOTE)
+    .typed(TeamBrief)                                   // a TypedTool
+    .tool(ToolDefinition::new("post").scope("board:write").destructive(), Post) // a Tool
+    .resource(Resource::new("board://rules", "rules").mime_type("text/markdown"),
+              StaticResource::text("text/markdown", RULES))
+    .resource_template(ResourceTemplate::new("board://post/{id}", "post").scope("board:read"), Posts)
+    .prompt(Prompt::new("team_setup").argument("project", "Project name", true),
+            TextPrompt(SETUP_TEXT.into()))
+    .completer(ProjectNames)
+    .page_size(50)
+    .build();
 ```
 
-`Reply::into_http()` is an `http::Response<String>`, which both axum and Laravel Rust accept as a response — so there is no framework feature to enable.
+- **`Tool<C>`** is the untyped trait (`Map<String, Value>` in, `ToolResult` out);
+  **`TypedTool<C>`** deserializes the arguments into your struct (a mismatch is a tool error the
+  model can fix) and serializes the output into `structuredContent` plus its JSON text. Use
+  `#[serde(deny_unknown_fields)]` to refuse unknown arguments.
+- **Errors**: `ToolError::Input(text)` → a result with `isError: true` the model can act on;
+  `ToolError::Internal(e)` (any `std::error::Error` via `?`) → a generic text, the details are
+  never sent; `ToolError::Defer` → another server answers (see the PHP mode).
+- **`Context`** is your caller type: `has_scope()` and `record()` (the audit hook, called for
+  `initialize`, `tools/call`, `prompts/get`, `resources/read` — including scope refusals). The
+  ready-made `Principal` has a subject, a token id, an agent name and scopes, with a hierarchy
+  (`board` grants `board:read`).
+- **Lists** are paginated (opaque cursors), filtered by scope, and carry caching hints
+  (`ServerBuilder::cache`; default `ttlMs: 0`, `private`).
 
-## Serving next to PHP
+## Serving it
 
-List every tool the PHP server has, and add a handler only for the ones ported to Rust:
+`Endpoint::new(server, authenticator)` is the HTTP side; mount it with
+`owlfold_laravel_mcp::axum::router(endpoint, "/mcp")`, with
+`owlfold_laravel_mcp::laravel::route(router, "/mcp", endpoint)` in Laravel Rust's API routes,
+or call `endpoint.handle(HttpRequest { method, headers, body })` from any framework and return
+`reply.into_http()`.
+
+```rust
+let endpoint = Endpoint::new(server, auth)
+    .oauth(ProtectedResourceMetadata::new("https://example.com/mcp")
+        .authorization_server("https://auth.example.com")
+        .scopes(["board:read"]))
+    .allow_origin("https://app.example.com")   // only if a browser client calls it
+    .rate_limiter(PerToken::default())
+    .max_body_bytes(512 * 1024);
+```
+
+**Authenticators**: `NoAuth` (local tools), `StaticTokens` (a fixed set, compared in constant
+time), `FnAuthenticator::new(|bearer, headers| async { … })` (look the token's hash up in your
+database, introspect it, or verify a JWT — checking that `aud` is exactly your resource URL), or
+your own `impl Authenticator`.
+
+## Protocol support
+
+| | |
+|---|---|
+| Revisions | `2026-07-28` (stateless), `2025-11-25`, `2025-06-18`, `2025-03-26` (`initialize`, no session) |
+| Lifecycle | `server/discover`, `initialize`, `ping`, notifications (`202`) |
+| Tools | `tools/list` (paged), `tools/call`; `inputSchema`, `outputSchema`, `structuredContent`, annotations, `_meta`; `x-mcp-header` validation |
+| Resources | `resources/list`, `resources/templates/list`, `resources/read` (text and blob) |
+| Prompts | `prompts/list`, `prompts/get` |
+| Utilities | `completion/complete`, cursor pagination, caching hints (`ttlMs`, `cacheScope`) |
+| Transport | Streamable HTTP, JSON responses; `405` for `GET`/`DELETE`; `Mcp-Session-Id` ignored, never minted |
+| Errors | JSON-RPC codes, `HeaderMismatch` `-32020`, `UnsupportedProtocolVersion` `-32022` (`400`), unknown method `404` (2026-07-28) |
+| Auth | OAuth 2.1 resource server: `401` + `resource_metadata`, `403 insufficient_scope`, RFC 9728 metadata |
+
+Not implemented (yet): SSE response streams (so no `notifications/progress` or
+`notifications/message`; every answer is one JSON object, which the specification allows),
+`subscriptions/listen` and `list_changed` notifications (lists advertise `listChanged: false`
+and use caching hints instead), multi round-trip requests (`input_required`: elicitation,
+sampling), the tasks extension, logging (deprecated in 2026-07-28), JSON Schema validation of
+untyped tools' arguments (typed tools are validated by serde). Cancellation works by the
+transport: when a client drops the connection, axum drops the call's future.
+
+## Security
+
+- **Limits before parsing.** `Content-Length` and the body are checked against
+  `max_body_bytes` (default 1 MiB) before any parsing; the axum helper reads at most that much.
+  JSON nesting is capped (default 64; `serde_json`'s own recursion limit of 128 guards the
+  parser's stack). One message per request: batches are refused.
+- **DNS rebinding.** A request with an `Origin` header passes only if that origin is on the
+  allow-list (`Endpoint::allow_origin`; none by default). Bind local servers to `127.0.0.1`.
+- **Sign-in first.** The `Authenticator` runs on every request before the body is parsed, so an
+  unauthenticated caller never reaches the parser or a tool. Tokens are read from the
+  `Authorization` header only (never the query string); `Debug` of the auth types never prints
+  a token. Use `constant_time_eq`, or better, look tokens up by hash.
+- **Scopes per tool, resource, template and prompt.** Hidden from lists without the scope;
+  calls refused with `403 insufficient_scope` naming the scope, so clients can step up.
+- **No secrets in answers.** `ToolError::Internal` and resource/prompt failures are answered
+  with a generic text; caller-supplied names are cut to 128 characters when echoed in errors;
+  answers carry `cache-control: no-store`.
+- **Header/body consistency.** Stateless-era requests must carry `MCP-Protocol-Version`,
+  `Mcp-Method`, `Mcp-Name` and annotated `Mcp-Param-*` headers that match the body — so a
+  gateway routing or rate-limiting by header sees what the server executes.
+- **Untrusted content.** Wrap text other people wrote with `content::untrusted("member_content",
+  …)` and put `content::UNTRUSTED_NOTE` in the instructions. This is a convention, not a
+  sandbox: keep tools that act behind write scopes.
+- **Rate limits and audit**: `RateLimiter` runs after sign-in, before dispatch (`429` +
+  `Retry-After`); `Context::record` sees every tool call, prompt and resource read, and every scope refusal.
+- **Robustness**: `#![forbid(unsafe_code)]`; property tests feed arbitrary messages, bytes and
+  headers through both modes and the endpoint; `cargo audit` runs in CI.
+
+What stays yours: TLS, CORS for browser clients (a `tower-http` layer), token issuance, the
+audit log's storage, rate-limit counters shared across instances.
+
+## PHP-compatible mode
+
+`Server::new(info)` with a `Transport` is the 0.1 API, unchanged: every answer **byte for byte**
+as a PHP Laravel MCP server built on plain controllers gives it, so a Rust service can answer
+next to the PHP one and take it over tool by tool. List every tool PHP has
+(`ToolDefinition::from_json` of a PHP export), add handlers for the ones ported, and let
+`Server::route` send the rest back (`503`, which nginx hands to PHP):
 
 ```rust
 match server.route(&message) {
     Route::Defer => return StatusCode::SERVICE_UNAVAILABLE.into_response(), // nginx → PHP
-    Route::Serve => { /* sign in, rate limits, then server.handle(…) */ }
+    Route::Serve => { /* sign in, rate limits, then server.handle(&message, &caller) */ }
 }
 ```
-
-With nginx in front:
 
 ```nginx
 location = /api/mcp {
@@ -114,24 +194,12 @@ location = /api/mcp {
 }
 ```
 
-nginx buffers the request body before proxying (`proxy_request_buffering on`, the default), so the same `POST` body reaches PHP after Rust's `503`.
-
-A tool can also defer at run time with `ToolError::Defer` — for a case it does not handle exactly as PHP — as long as it has not changed anything yet.
-
-The transport is stateless (no `Mcp-Session-Id`, no server-sent events): any instance, Rust or PHP, can answer any request.
-
-## What exactly is reproduced
-
-The checks, their order and their texts are those of a PHP Laravel MCP server built on plain controllers (the [DevSense](https://devsense.work) portfolio server):
-
-- **Transport**: `405` + `Allow: POST` for other methods; `403 Origin not allowed.` unless the `Origin` host is the app's; `413` above the size limit (by `Content-Length` and by the body); `400 Parse error.` (also beyond `json_decode`'s depth of 64); `400 Invalid Request.` for an empty or scalar body; `400 Batch requests are not supported.` for lists. These error bodies use Laravel's default JSON flags (`\/`, `é`).
-- **JSON-RPC**: an id must be a string or an integer (`1.0` is not); `jsonrpc` must be `"2.0"`; a message without `method` is a client response (`202`); a notification gets `202`; `params` must be an object — or a list, as PHP's `is_array()` allows; `params: null` counts as missing.
-- **tools/call**: `name` is required; `arguments` must be an object (`[]` passes, `{"0": …}` does not: it is a PHP list); the name is cut to 128 characters (`Str::limit($name, 128, '')`) before lookup; unknown tool → `-32602 Unknown tool: …`; missing permission → `-32602` (text configurable in `Messages`); bad input → result with `isError: true`; a failure → generic `isError` text.
-- **Output**: PHP's `json_encode()` with `JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES` — U+2028/U+2029 escaped, `1.0` as `1`, `1e25` as `1.0e+25`; tool text pretty-printed with four spaces; `content`, `isError`, `structuredContent` in that order.
-
-`tests/php_wire.rs` replays 31 requests recorded from the PHP server — `initialize` in three forms, `tools/list` for two tokens (54 KB), tool calls, every error above — and compares each answer **byte for byte**.
-
-Not included: sign-in, rate limits and the audit log's storage — they belong to your application (see `Context`). Batches, sessions, server-sent events and resources/prompts helpers are not implemented; add your own methods with `Server::method`.
+What is reproduced: the transport checks and their texts (`405`, `403 Origin not allowed.`,
+`413`, `400 Parse error.` beyond PHP's depth of 64, batch refusal), JSON-RPC checks as PHP sees
+decoded JSON (`php`), the tool name cut by `Str::limit()`, error texts (`Messages`), and PHP's
+`json_encode()` output (`php_json`: `\/`, U+2028, `1.0` as `1`, four-space pretty print).
+`tests/php_wire.rs` replays 31 requests recorded from the PHP server and compares every answer
+byte for byte.
 
 ## License
 

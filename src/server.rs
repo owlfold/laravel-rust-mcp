@@ -1,10 +1,13 @@
-//! The JSON-RPC dispatcher of an MCP server: `initialize`, `ping`, `tools/list`, `tools/call`,
-//! your own methods (such as `prompts/list`), notifications.
+//! The JSON-RPC dispatcher of an MCP server, in one of two [`Mode`]s:
 //!
-//! The order of the checks and every error text are those of a PHP Laravel MCP server, so a
-//! Rust server built with this module can take over from a PHP one — or answer next to it, one
-//! tool at a time: [`Server::route`] says, before anything runs, whether this server answers a
-//! message or leaves it to the other one.
+//! - **standard** ([`Server::builder`]): the MCP specification — the stateless `2026-07-28`
+//!   revision (per-request `_meta`, `server/discover`, `resultType`, caching hints) and the
+//!   `initialize`-based `2025-11-25`, `2025-06-18` and `2025-03-26` revisions on the same
+//!   endpoint; tools, resources, resource templates, prompts, completion, pagination.
+//! - **PHP-compatible** ([`Server::new`]): the order of the checks and every error text are
+//!   those of a PHP Laravel MCP server, so a Rust server can take over from a PHP one — or
+//!   answer next to it, one tool at a time: [`Server::route`] says, before anything runs,
+//!   whether this server answers a message or leaves it to the other one.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,12 +16,67 @@ use serde_json::{Map, Value, json};
 
 use crate::jsonrpc::{self, Id, code};
 use crate::php;
+use crate::primitives::{
+    Completer, Prompt, PromptHandler, Resource, ResourceHandler, ResourceTemplate,
+};
 use crate::tool::{BoxFuture, Tool, ToolDefinition, ToolError, ToolResult};
 use crate::transport::Reply;
+use crate::typed::{Typed, TypedTool};
 
-/// Protocol versions a server speaks, newest first. An unknown requested version gets the
-/// newest.
+/// Protocol versions of the PHP-compatible mode ([`Server::new`]), newest first. An unknown
+/// requested version gets the newest.
 pub const PROTOCOL_VERSIONS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
+
+/// The newest MCP revision this crate implements.
+pub const LATEST_PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// Protocol versions of the standard mode ([`Server::builder`]), newest first: the stateless
+/// `2026-07-28` and the three `initialize`-based revisions before it.
+pub const STANDARD_PROTOCOL_VERSIONS: [&str; 4] =
+    ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
+
+/// Whether a version is one of the stateless revisions (no `initialize`; `_meta` on every
+/// request), `2026-07-28` and later.
+pub fn is_stateless_version(version: &str) -> bool {
+    version.len() == 10 && version >= LATEST_PROTOCOL_VERSION
+}
+
+/// How a [`Server`] speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// The MCP specification ([`Server::builder`]).
+    Standard,
+    /// Byte for byte what a PHP Laravel MCP server answers ([`Server::new`]).
+    PhpCompat,
+}
+
+/// Who may cache list results (`cacheScope`, revision `2026-07-28`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheScope {
+    /// The same for every caller: shared caches may keep it.
+    Public,
+    /// May differ per caller (lists filtered by scope): only the caller's own cache.
+    Private,
+}
+
+/// Caching hints on `server/discover`, the list methods and `resources/read`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CachePolicy {
+    /// `ttlMs`: how long a client may consider a result fresh.
+    pub ttl_ms: u64,
+    /// `cacheScope`.
+    pub scope: CacheScope,
+}
+
+impl Default for CachePolicy {
+    /// `ttlMs: 0`, `private`: always re-fetch, never share — safe for per-caller lists.
+    fn default() -> Self {
+        Self {
+            ttl_ms: 0,
+            scope: CacheScope::Private,
+        }
+    }
+}
 
 /// Who is calling: what the caller may do, and where its calls are recorded.
 pub trait Context: Send + Sync {
@@ -35,10 +93,14 @@ pub trait Context: Send + Sync {
 
 /// A call to [`Context::record`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Event<'a> {
-    /// `initialize` or `tools/call`.
+    /// `initialize` or `tools/call`; in the standard mode also `prompts/get` and
+    /// `resources/read`.
     pub method: &'a str,
-    /// The tool's name for `tools/call` (as limited by [`Messages::max_tool_name`]).
+    /// The tool's name for `tools/call` (in the PHP mode as limited by
+    /// [`Messages::max_tool_name`]); the prompt's name for `prompts/get`; the URI for
+    /// `resources/read`. Caller-supplied: escape it before you display it.
     pub tool: Option<&'a str>,
     /// How it went.
     pub status: Status,
@@ -164,13 +226,30 @@ pub enum Route {
 
 /// What [`Server::handle`] gives back.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Outcome {
-    /// `200` with this JSON-RPC message.
+    /// `200` with this JSON-RPC message, encoded as PHP would (PHP mode).
     Message(Value),
     /// `202` without a body (a notification, or a response from the client).
     Accepted,
     /// Another server must answer the request.
     Defer,
+    /// This JSON-RPC message with this HTTP status (standard mode).
+    Response {
+        /// `200`, or `400`/`404` where the transport specification asks for them.
+        status: u16,
+        /// The JSON-RPC message.
+        message: Value,
+    },
+    /// The caller lacks a scope (standard mode): `403` with
+    /// `WWW-Authenticate: Bearer error="insufficient_scope", scope="…"` and this JSON-RPC
+    /// error, so that the client can ask the user for more access.
+    Forbidden {
+        /// The JSON-RPC error message.
+        message: Value,
+        /// The scopes the call needs.
+        scopes: Vec<String>,
+    },
 }
 
 impl Outcome {
@@ -180,22 +259,64 @@ impl Outcome {
             Self::Message(message) => Some(Reply::message(message)),
             Self::Accepted => Some(Reply::accepted()),
             Self::Defer => None,
+            Self::Response { status, message } => Some(Reply::standard(*status, message)),
+            Self::Forbidden { message, scopes } => Some(Reply::standard(403, message).with_header(
+                "www-authenticate",
+                crate::auth::www_authenticate(&[
+                    ("error", "insufficient_scope"),
+                    ("scope", &scopes.join(" ")),
+                ]),
+            )),
+        }
+    }
+
+    /// The JSON-RPC message, if there is one.
+    pub fn message(&self) -> Option<&Value> {
+        match self {
+            Self::Message(message)
+            | Self::Response { message, .. }
+            | Self::Forbidden { message, .. } => Some(message),
+            Self::Accepted | Self::Defer => None,
         }
     }
 }
 
-/// An MCP server: its info, the tools it lists, the tools it runs, its own methods.
+/// An MCP server: its info, the tools it lists, the tools it runs, its resources and prompts,
+/// its own methods. Build one for a new project with [`Server::builder`]; [`Server::new`]
+/// builds one in the PHP-compatible mode.
 pub struct Server<C> {
-    info: ServerInfo,
-    messages: Messages,
-    tools: Vec<ToolDefinition>,
-    handlers: HashMap<String, Arc<dyn Tool<C>>>,
-    methods: HashMap<String, Arc<dyn Method<C>>>,
-    defer_unknown_methods: bool,
+    pub(crate) info: ServerInfo,
+    pub(crate) messages: Messages,
+    pub(crate) tools: Vec<ToolDefinition>,
+    pub(crate) handlers: HashMap<String, Arc<dyn Tool<C>>>,
+    pub(crate) methods: HashMap<String, Arc<dyn Method<C>>>,
+    pub(crate) defer_unknown_methods: bool,
+    pub(crate) mode: Mode,
+    pub(crate) resources: Vec<(Resource, Arc<dyn ResourceHandler<C>>)>,
+    pub(crate) templates: Vec<(ResourceTemplate, Arc<dyn ResourceHandler<C>>)>,
+    pub(crate) prompts: Vec<(Prompt, Arc<dyn PromptHandler<C>>)>,
+    pub(crate) completer: Option<Arc<dyn Completer<C>>>,
+    pub(crate) page_size: usize,
+    pub(crate) cache: CachePolicy,
+}
+
+impl<C> std::fmt::Debug for Server<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server")
+            .field("name", &self.info.name)
+            .field("mode", &self.mode)
+            .field("tools", &self.tools.len())
+            .field("resources", &self.resources.len())
+            .field("templates", &self.templates.len())
+            .field("prompts", &self.prompts.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<C: Context> Server<C> {
-    /// A server without tools.
+    /// A server in the **PHP-compatible** mode, without tools: every answer byte for byte as a
+    /// PHP Laravel MCP server gives it (see the crate's README). For a new project, use
+    /// [`Server::builder`].
     pub fn new(info: ServerInfo) -> Self {
         Self {
             info,
@@ -204,7 +325,53 @@ impl<C: Context> Server<C> {
             handlers: HashMap::new(),
             methods: HashMap::new(),
             defer_unknown_methods: false,
+            mode: Mode::PhpCompat,
+            resources: Vec::new(),
+            templates: Vec::new(),
+            prompts: Vec::new(),
+            completer: None,
+            page_size: 0,
+            cache: CachePolicy::default(),
         }
+    }
+
+    /// A server in the **standard** mode, named `name` at `version`.
+    ///
+    /// ```
+    /// use owlfold_laravel_mcp::{Anonymous, Server, StaticResource, Resource};
+    ///
+    /// let server = Server::<Anonymous>::builder("notes", "1.0.0")
+    ///     .instructions("Read notes://readme first.")
+    ///     .resource(
+    ///         Resource::new("notes://readme", "readme").mime_type("text/markdown"),
+    ///         StaticResource::text("text/markdown", "# Notes"),
+    ///     )
+    ///     .build();
+    /// assert!(server.info().capabilities.get("resources").is_some());
+    /// ```
+    pub fn builder(name: impl Into<String>, version: impl Into<String>) -> ServerBuilder<C> {
+        let mut info = ServerInfo::new(name, "", version);
+        info.protocol_versions = STANDARD_PROTOCOL_VERSIONS
+            .iter()
+            .map(|v| (*v).to_owned())
+            .collect();
+        let mut server = Self::new(info);
+        server.mode = Mode::Standard;
+        server.page_size = 100;
+        ServerBuilder {
+            server,
+            capabilities: None,
+        }
+    }
+
+    /// The mode.
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// A listed tool by name.
+    pub fn tool_definition(&self, name: &str) -> Option<&ToolDefinition> {
+        self.tools.iter().find(|t| t.name == name)
     }
 
     /// Other error texts.
@@ -270,6 +437,13 @@ impl<C: Context> Server<C> {
             return Route::Serve;
         }
         let params = params(message);
+        if self.mode == Mode::Standard
+            && !self.methods.contains_key(method.as_str())
+            && crate::standard::is_builtin(method)
+            && method != "tools/call"
+        {
+            return Route::Serve;
+        }
         match method.as_str() {
             "initialize" | "ping" | "tools/list" => Route::Serve,
             "tools/call" => match php::get(params, "name") {
@@ -294,8 +468,12 @@ impl<C: Context> Server<C> {
         }
     }
 
-    /// Answer one message (see [`Transport::read`](crate::Transport::read)).
+    /// Answer one message (see [`Transport::read`](crate::Transport::read), or let an
+    /// [`Endpoint`](crate::Endpoint) call this).
     pub async fn handle(&self, message: &Map<String, Value>, context: &C) -> Outcome {
+        if self.mode == Mode::Standard {
+            return self.handle_standard(message, context).await;
+        }
         let has_id = message.contains_key("id");
         let id = message.get("id").and_then(Id::from_value);
         if has_id && id.is_none() {
@@ -463,12 +641,188 @@ impl<C: Context> Server<C> {
     }
 
     fn limit_name(&self, name: &str) -> String {
-        php::str_limit(name, self.messages.max_tool_name, "")
+        match self.mode {
+            Mode::PhpCompat => php::str_limit(name, self.messages.max_tool_name, ""),
+            Mode::Standard => name.to_owned(),
+        }
+    }
+}
+
+/// Builds a [`Server`] in the standard mode: see [`Server::builder`].
+pub struct ServerBuilder<C> {
+    server: Server<C>,
+    capabilities: Option<Value>,
+}
+
+impl<C> std::fmt::Debug for ServerBuilder<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerBuilder")
+            .field("server", &self.server)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: Context> ServerBuilder<C> {
+    /// `serverInfo.title`: a human name.
+    #[must_use]
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.server.info.title = title.into();
+        self
+    }
+
+    /// `serverInfo.websiteUrl`.
+    #[must_use]
+    pub fn website_url(mut self, url: impl Into<String>) -> Self {
+        self.server.info.website_url = Some(url.into());
+        self
+    }
+
+    /// `instructions`: how a model should use this server (sent by `initialize` and
+    /// `server/discover`).
+    #[must_use]
+    pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.server.info.instructions = Some(instructions.into());
+        self
+    }
+
+    /// Replace the computed `capabilities` (by default: `tools`, `resources`, `prompts` and
+    /// `completions` for what is registered).
+    #[must_use]
+    pub fn capabilities(mut self, capabilities: Value) -> Self {
+        self.capabilities = Some(capabilities);
+        self
+    }
+
+    /// The protocol versions to accept, newest first (default:
+    /// [`STANDARD_PROTOCOL_VERSIONS`]). Drop the old ones to refuse old clients.
+    #[must_use]
+    pub fn protocol_versions(mut self, versions: &[&str]) -> Self {
+        self.server.info.protocol_versions = versions.iter().map(|v| (*v).to_owned()).collect();
+        self
+    }
+
+    /// Items per page of the list methods (default 100; `0` sends every item at once).
+    #[must_use]
+    pub fn page_size(mut self, size: usize) -> Self {
+        self.server.page_size = size;
+        self
+    }
+
+    /// Caching hints (default: `ttlMs: 0`, `private`).
+    #[must_use]
+    pub fn cache(mut self, policy: CachePolicy) -> Self {
+        self.server.cache = policy;
+        self
+    }
+
+    /// Other error texts ([`Messages::internal_error`] is the one the standard mode uses).
+    #[must_use]
+    pub fn messages(mut self, messages: Messages) -> Self {
+        self.server.messages = messages;
+        self
+    }
+
+    /// A tool: its definition and its code.
+    #[must_use]
+    pub fn tool(mut self, definition: ToolDefinition, tool: impl Tool<C> + 'static) -> Self {
+        let name = definition.name.clone();
+        self.server.tools.retain(|t| t.name != name);
+        self.server.tools.push(definition);
+        self.server.handlers.insert(name, Arc::new(tool));
+        self
+    }
+
+    /// A [`TypedTool`]: its definition comes from [`TypedTool::definition`].
+    #[must_use]
+    pub fn typed<T: TypedTool<C> + 'static>(self, tool: T) -> Self {
+        let definition = tool.definition();
+        self.tool(definition, Typed(tool))
+    }
+
+    /// A tool listed here but run by another server ([`Server::route`] defers its calls).
+    #[must_use]
+    pub fn listed(mut self, definition: ToolDefinition) -> Self {
+        self.server.tools.push(definition);
+        self
+    }
+
+    /// A resource with a fixed URI.
+    #[must_use]
+    pub fn resource(
+        mut self,
+        resource: Resource,
+        handler: impl ResourceHandler<C> + 'static,
+    ) -> Self {
+        self.server.resources.push((resource, Arc::new(handler)));
+        self
+    }
+
+    /// A resource template: every URI it matches is read by `handler`.
+    #[must_use]
+    pub fn resource_template(
+        mut self,
+        template: ResourceTemplate,
+        handler: impl ResourceHandler<C> + 'static,
+    ) -> Self {
+        self.server.templates.push((template, Arc::new(handler)));
+        self
+    }
+
+    /// A prompt.
+    #[must_use]
+    pub fn prompt(mut self, prompt: Prompt, handler: impl PromptHandler<C> + 'static) -> Self {
+        self.server.prompts.push((prompt, Arc::new(handler)));
+        self
+    }
+
+    /// Argument completion (`completion/complete`).
+    #[must_use]
+    pub fn completer(mut self, completer: impl Completer<C> + 'static) -> Self {
+        self.server.completer = Some(Arc::new(completer));
+        self
+    }
+
+    /// A JSON-RPC method of your own; it takes precedence over a built-in one of the same name.
+    #[must_use]
+    pub fn method(mut self, name: impl Into<String>, method: impl Method<C> + 'static) -> Self {
+        self.server.methods.insert(name.into(), Arc::new(method));
+        self
+    }
+
+    /// Leave unknown methods to another server instead of answering "Method not found".
+    #[must_use]
+    pub fn defer_unknown_methods(mut self, defer: bool) -> Self {
+        self.server.defer_unknown_methods = defer;
+        self
+    }
+
+    /// The server.
+    pub fn build(mut self) -> Server<C> {
+        let computed = || {
+            let s = &self.server;
+            let mut caps = Map::new();
+            if !s.tools.is_empty() {
+                caps.insert("tools".into(), json!({"listChanged": false}));
+            }
+            if !s.resources.is_empty() || !s.templates.is_empty() {
+                caps.insert("resources".into(), json!({"listChanged": false}));
+            }
+            if !s.prompts.is_empty() {
+                caps.insert("prompts".into(), json!({"listChanged": false}));
+            }
+            if s.completer.is_some() {
+                caps.insert("completions".into(), json!({}));
+            }
+            Value::Object(caps)
+        };
+        let capabilities = self.capabilities.clone().unwrap_or_else(computed);
+        self.server.info.capabilities = capabilities;
+        self.server
     }
 }
 
 /// `$message['params'] ?? []`
-fn params(message: &Map<String, Value>) -> &Value {
+pub(crate) fn params(message: &Map<String, Value>) -> &Value {
     static EMPTY: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     match message.get("params") {
         None | Some(Value::Null) => EMPTY.get_or_init(|| Value::Object(Map::new())),

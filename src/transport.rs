@@ -173,6 +173,21 @@ impl Reply {
         }
     }
 
+    /// A JSON-RPC message with a status, encoded by `serde_json` (standard mode); never stored
+    /// by caches (`cache-control: no-store`): MCP answers are per caller.
+    pub fn standard(status: u16, message: &Value) -> Self {
+        Self::json(status, message.to_string()).with_header("cache-control", "no-store")
+    }
+
+    /// A status without a body.
+    pub fn empty(status: u16) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: String::new(),
+        }
+    }
+
     /// Add a header.
     #[must_use]
     pub fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
@@ -181,18 +196,22 @@ impl Reply {
     }
 
     /// The `http` crate's response: return it from an axum or Laravel Rust handler as it is.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a header value is not a valid HTTP header value.
+    /// A header whose value is not a valid HTTP header value is left out (never a panic); an
+    /// invalid status becomes `500`.
     pub fn into_http(self) -> http::Response<String> {
-        let mut builder = http::Response::builder().status(self.status);
+        let mut response = http::Response::new(self.body);
+        *response.status_mut() = http::StatusCode::from_u16(self.status)
+            .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
+        let headers = response.headers_mut();
         for (name, value) in self.headers {
-            builder = builder.header(name, value);
+            if let (Ok(name), Ok(value)) = (
+                http::HeaderName::from_bytes(name.as_bytes()),
+                http::HeaderValue::from_str(&value),
+            ) {
+                headers.append(name, value);
+            }
         }
-        builder
-            .body(self.body)
-            .expect("a status code and header values that are valid")
+        response
     }
 }
 
@@ -209,7 +228,7 @@ fn php_int(header: &str) -> usize {
 }
 
 /// Nesting as PHP's JSON parser counts it: each array or object is one level.
-fn depth(value: &Value) -> usize {
+pub(crate) fn depth(value: &Value) -> usize {
     match value {
         Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
         Value::Object(map) => 1 + map.values().map(depth).max().unwrap_or(0),

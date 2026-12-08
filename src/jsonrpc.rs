@@ -14,6 +14,19 @@ pub mod code {
     pub const INVALID_PARAMS: i64 = -32602;
     /// The server failed.
     pub const INTERNAL_ERROR: i64 = -32603;
+    /// MCP `2025-11-25` and before: no such resource (`2026-07-28` uses [`INVALID_PARAMS`]).
+    pub const RESOURCE_NOT_FOUND: i64 = -32002;
+    /// MCP `HeaderMismatch`: the `Mcp-*` headers do not match the body (HTTP `400`).
+    pub const HEADER_MISMATCH: i64 = -32020;
+    /// MCP `MissingRequiredClientCapability` (HTTP `400`).
+    pub const MISSING_REQUIRED_CLIENT_CAPABILITY: i64 = -32021;
+    /// MCP `UnsupportedProtocolVersion` (HTTP `400`), with `data.supported`.
+    pub const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
+    /// This crate's code for a rate-limit refusal (HTTP `429`). Application-defined: outside
+    /// the ranges JSON-RPC and MCP reserve.
+    pub const RATE_LIMITED: i64 = -31029;
+    /// This crate's code for a sign-in refusal (HTTP `401`/`403`). Application-defined.
+    pub const UNAUTHORIZED: i64 = -31001;
 }
 
 /// A request id: a string or an integer (PHP's `is_string($id) || is_int($id)`; a float such as
