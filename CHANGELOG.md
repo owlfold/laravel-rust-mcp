@@ -1,6 +1,14 @@
 # Changelog
 
-## 0.2.0 — unreleased
+## 0.3.0 — unreleased
+
+- The `laravel` feature uses Laravel Rust 0.3 (`laravel-rust = "0.3"`). Its `Router` is part of
+  `laravel::route()`, so this is a new minor version; the code did not change. Without the
+  `laravel` feature nothing changed: the core, the `axum` feature and the PHP mode are the same
+  as in 0.2.0.
+- `serde` 1.0.230 in `Cargo.lock` (1.0.229 was yanked).
+
+## 0.2.0 — 2026-12-08
 
 A general-purpose MCP server library: a **standard mode** for new projects next to the
 PHP-compatible mode of 0.1, which is unchanged (the PHP wire tests pass byte for byte, and the

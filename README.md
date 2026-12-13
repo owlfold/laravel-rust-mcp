@@ -20,7 +20,7 @@ This is a community package. It is not part of Laravel and is not maintained by 
 
 ```toml
 [dependencies]
-owlfold-laravel-mcp = { version = "0.2", features = ["axum", "schemars"] }
+owlfold-laravel-mcp = { version = "0.3", features = ["axum", "schemars"] }
 ```
 
 Features: `axum` (router helpers), `laravel` (Laravel Rust routes; implies `axum`), `schemars`
