@@ -1,6 +1,16 @@
 # Changelog
 
-## 0.3.0 — unreleased
+## 0.4.0 — unreleased
+
+- The `laravel` feature uses Laravel Rust 0.4 (`laravel-rust = "0.4"`). Its `Router` is part of
+  `laravel::route()`, so this is a new minor version (0.x: the minor is the breaking number); the
+  code did not change. None of Laravel Rust 0.4's breaking changes (validation rule arrays,
+  `load_where`, the lowercase `Ulid`, `TypesenseEngine`) touch this crate. Without the `laravel`
+  feature nothing changed: the core, the `axum` feature and the PHP mode are the same as in 0.3.0
+  (and 0.2.0).
+- Which version for which Laravel Rust: 0.4 → 0.4, 0.3 → 0.3, 0.2 → 0.2.
+
+## 0.3.0 — 2026-12-13
 
 - The `laravel` feature uses Laravel Rust 0.3 (`laravel-rust = "0.3"`). Its `Router` is part of
   `laravel::route()`, so this is a new minor version; the code did not change. Without the
