@@ -20,11 +20,14 @@ This is a community package. It is not part of Laravel and is not maintained by 
 
 ```toml
 [dependencies]
-owlfold-laravel-mcp = { version = "0.3", features = ["axum", "schemars"] }
+owlfold-laravel-mcp = { version = "0.4", features = ["axum", "schemars"] }
 ```
 
 Features: `axum` (router helpers), `laravel` (Laravel Rust routes; implies `axum`), `schemars`
 (JSON Schemas from types). The core needs only `serde_json`, `serde`, `http` and `base64`.
+
+The `laravel` feature follows Laravel Rust's minor version: 0.4 of this crate is for Laravel Rust
+0.4 (use 0.3 for Laravel Rust 0.3). Without that feature any version works.
 
 ## Quick start
 
