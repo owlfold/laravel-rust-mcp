@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 — unreleased
+## 0.5.0 — 2026-12-24
 
 - The `laravel` feature uses Laravel Rust 0.5 (`laravel-rust = "0.5"`). Its `Router` is part of
   `laravel::route()`, so this is a new minor version (0.x: the minor is the breaking number); the

@@ -28,6 +28,7 @@ Features: `axum` (router helpers), `laravel` (Laravel Rust routes; implies `axum
 
 The `laravel` feature follows Laravel Rust's minor version: 0.5 of this crate is for Laravel Rust
 0.5 (use 0.4 for Laravel Rust 0.4, 0.3 for 0.3). Without that feature any version works.
+The crate needs Rust 1.88; with the `laravel` feature, Rust 1.99, as Laravel Rust does.
 
 ## Quick start
 
