@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0 — 2027-01-02
+
+- The `laravel` feature uses Laravel Rust 0.7 (`laravel-rust = "0.7"`). Its `Router` is part of
+  this crate's API with that feature, so this is a new minor version; the code did not change.
+  None of the breaking changes of Laravel Rust 0.6 and 0.7 touch this crate. There is no release
+  for Laravel Rust 0.6.
+- Without the `laravel` feature nothing changes: the core, `axum` and `schemars` are the same as
+  in 0.5.0 (and 0.2.0).
+- Which version for which Laravel Rust: 0.7 → 0.7, 0.5 → 0.5, 0.4 → 0.4, 0.3 → 0.3, 0.2 → 0.2.
+
 ## 0.5.0 — 2026-12-24
 
 - The `laravel` feature uses Laravel Rust 0.5 (`laravel-rust = "0.5"`). Its `Router` is part of
